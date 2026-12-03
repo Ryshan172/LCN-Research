@@ -1,3 +1,5 @@
+from datetime import datetime
+from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from lcn_functions.model import create_lcn
@@ -19,6 +21,7 @@ from workflows.application_workflow import run_application_workflow, summarise_a
 from workflows.med_data_workflow import run_medical_experiments
 from workflows.rq1_experiments import experiment_run_controller, experiment_run_variants
 from workflows.rq2_experiments import rq2_experiment_run_variants_simple, summarise_rq2_results
+from workflows.rq2_experiments_alt_run import run_experiment as run_rq2_alt, summarise_saved_run
 from workflows.rq2_med_app_workflow import generate_med_test_lcn, rq2_med_experiments_variation_run
 from workflows.rq3_experiments import rq3_main_experiments, rq3_robustness_experiments, rq3_sensitivity_experiments, summarise_rq3_results
 
@@ -326,6 +329,19 @@ def run_rq2_experiments():
             status_code=500,
             detail=f"Error running experiments: {e}"
         )
+
+@router.post("/run-rq2-alt-experiments")
+def run_rq2_alt_experiments():
+    """Run the paired IBIC and BIC comparison with the workflow defaults."""
+    try:
+        # Changed: Give each alternate experiment its own results directory.
+        output = Path("results_rq2_alt")
+        run_rq2_alt(output)
+        return {"status": "success", "output_dir": str(output)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error running alternate RQ2 experiments: {e}") from e
+
+
 
 @router.post("/summarise-rq2-results")
 def summarise_rq2_experiment_results():

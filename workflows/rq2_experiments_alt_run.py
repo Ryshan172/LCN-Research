@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from pgmpy.estimators import BIC, BayesianEstimator
+from pgmpy.estimators import BIC, BayesianEstimator, MaximumLikelihoodEstimator
 from pgmpy.models import DiscreteBayesianNetwork
 from scipy.stats import t
 
@@ -171,61 +171,83 @@ def summarize(frame, keys):
     return pd.DataFrame(rows)
 
 
-def run_experiment(output_dir, *, repeats=20, iterations=100, seed=1729,
-                   train_sizes=(50, 200), widths=(0.1, 0.3), test_size=500):
-    """Run the prespecified grid and write results separately from original RQ2."""
-    if min(repeats, iterations, test_size) < 1 or not train_sizes or min(train_sizes) < 1:
-        raise ValueError("Repeats, iterations and record counts must be positive")
-    if not widths or any(not 0 <= w <= 1 for w in widths):
-        raise ValueError("Full interval widths must be in [0, 1]")
-    if len(set(widths)) != len(widths) or len(set(train_sizes)) != len(train_sizes):
-        raise ValueError("Training sizes and widths must each be distinct")
+def run_experiment(output_dir, *, repeats=10, iterations=100, seed=1729,
+                   sizes=(5, 7, 9), in_degrees=(1, 2, 3, 4, 5),
+                   interval_width=0.3, num_samples=200):
+    """Run the base RQ2 grid, pairing IBIC and BIC on every strategy."""
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    paths = [output / name for name in ("paired_runs.csv", "by_condition.csv", "overall.csv", "draws.csv")]
-    if any(path.exists() for path in paths):
-        raise FileExistsError(f"Alternate run outputs already exist in {output}; select another directory")
-    seeds = random.Random(seed)
-    # Sample feasibility before examining any search outcome. Log every draw,
-    # including rejected ones, and never retry a weak result or a flat trajectory.
-    for repeat, width in product(range(1, repeats + 1), widths):
-        for attempt in range(1, 11):
-            draw_seed = seeds.getrandbits(32)
-            reason = ""
-            try:
-                model, records = draw_trial(draw_seed, width, max(train_sizes) + test_size)
-                # Check rule consistency on training data before running any arm.
-                rq2.rq2_family_scores(records.iloc[:max(train_sizes)], model["logical_constraints"],
-                                      "constraint", width)
-            except UnscorableRQ1Draw as exc:
-                reason = str(exc)
-            except RuntimeError as exc:
-                if not str(exc).startswith("Failed to generate valid LCN"):
-                    raise
-                reason = str(exc)
-            audit = dict(master_seed=seed, repeat=repeat, interval_width=width, attempt=attempt,
-                         draw_seed=draw_seed, accepted=not reason, rejection_reason=reason)
-            first_draw = repeat == 1 and width == widths[0] and attempt == 1
-            pd.DataFrame([audit]).to_csv(paths[3], mode="x" if first_draw else "a",
-                                         header=first_draw, index=False)
-            if not reason:
-                break
-        else:
-            raise RuntimeError(f"No usable draw for repeat {repeat}, width {width}; see {paths[3]}")
-        rows = pd.DataFrame(paired_rows(model, records, train_sizes, width, repeat, draw_seed,
-                                        attempt, iterations))
-        rows.to_csv(paths[0], mode="a", header=not paths[0].exists(), index=False)
+    path = output / "runs.csv"
+    if path.exists():
+        raise FileExistsError(f"Results already exist in {output}")
+    random.seed(seed)
+    np.random.seed(seed)
+    def make_model(size, degree):
+        return rq2.generate_lcn(size, interval_width, "uniform", degree)
+    # Changed: Reuse base RQ2's grid, round-robin edits and paired inputs.
+    trials = rq2.paired_trials(sizes, in_degrees, STRATEGIES, EDITS, repeats,
+                               make_model, num_samples)
+    for run_id, size, degree, repeat, strategy, edit, trial, start_seed in trials:
+        model, samples, aggregate = trial
+        nodes = model["nodes"]
+        rules = model.get("logical_constraints", [])
+        initial, available = rq2.experiment_start(nodes, rules, strategy, edit, degree, start_seed)
+        families = rq2.rq2_family_scores(samples, rules, strategy, interval_width)
+        mutation_seed = random.getrandbits(32)
+        rng_state = random.getstate()
+        # Changed: Fit both graphs exactly as in base RQ2 for its KL metric.
+        reference = DiscreteBayesianNetwork(model["edges"])
+        reference.add_nodes_from(nodes)
+        reference.fit(samples, estimator=MaximumLikelihoodEstimator)
+        for scorer_name, family in (("IBIC", families), ("BIC", BICFamilies(samples))):
+            random.seed(mutation_seed)
+            upper = []
+            best, trajectory = rq2.hill_climb(
+                samples, aggregate, nodes, logical_constraints=rules,
+                mutation_strategy=strategy, mutation_type=edit, max_iter=iterations,
+                max_in_degree=degree, initial_edges=initial, family_scores=family,
+                upper_trajectory=upper)
+            edges = best["edges"]
+            fitted = DiscreteBayesianNetwork(edges)
+            fitted.add_nodes_from(nodes)
+            fitted.fit(samples, estimator=MaximumLikelihoodEstimator)
+            shd = rq2.compute_shd(model, edges)
+            edge = rq2.compute_edge_metrics(model, edges, nodes)
+            sentence = rq2.evaluate_probability_sentences(fitted, model)["summary"]
+            row = {"run_id": run_id, "repeat": repeat + 1, "size": size,
+                   "in_degree": degree, "interval_width": interval_width,
+                   "num_samples": num_samples, "actual_samples": len(samples),
+                   "mutation_strategy": strategy, "mutation_type": edit,
+                   "scorer": scorer_name, "start_seed": start_seed,
+                   "mutation_seed": mutation_seed, "initial_move_available": available,
+                   "initial_edges": json.dumps(initial), "learned_edges": json.dumps(edges),
+                   "shd": shd["shd"], "missing_edges": len(shd["missing"]),
+                   "extra_edges": len(shd["extra"]), "orientation_errors": shd["orientation_errors"],
+                   "kl_divergence": rq2.compute_kl(reference, fitted, samples),
+                   "best_score": trajectory[-1], "upper_score": upper[-1],
+                   "trajectory_len": len(trajectory), **edge, **sentence}
+            pd.DataFrame([row]).to_csv(path, mode="a", header=not path.exists(), index=False)
+        random.setstate(rng_state)
+    return summarise_saved_run(output)
 
-    pairs = pd.read_csv(paths[0])
-    summarize(pairs, ["comparator", "interval_width", "training_rows", "strategy", "edit"]).to_csv(
-        paths[1], index=False)
-    # Strategies, edits and nested samples share a generating model. Average
-    # within each repeat first so these correlated runs do not inflate precision.
-    per_repeat = pairs.groupby(["comparator", "repeat"], as_index=False)[
-        ["log_loss_gain", "unknown_arc_error_reduction"]].mean()
-    overall = summarize(per_repeat, ["comparator"])
-    overall.to_csv(paths[2], index=False)
-    return overall
+
+def summarise_saved_run(output):
+    """Create a plot-ready summary with one row per scoring run."""
+    output = Path(output)
+    path = output / "runs.csv"
+    # Changed: Preserve summaries for alternate runs created by the earlier workflow.
+    if not path.exists():
+        pairs = pd.read_csv(output / "paired_runs.csv")
+        summarize(pairs, ["comparator", "interval_width", "training_rows", "strategy", "edit"]).to_csv(
+            output / "by_condition.csv", index=False)
+        per_repeat = pairs.groupby(["comparator", "repeat"], as_index=False)[
+            ["log_loss_gain", "unknown_arc_error_reduction"]].mean()
+        overall = summarize(per_repeat, ["comparator"])
+        overall.to_csv(output / "overall.csv", index=False)
+        return overall
+    runs = pd.read_csv(path)
+    runs.to_csv(output / "summary.csv", index=False)
+    return runs
 
 
 if __name__ == "__main__":

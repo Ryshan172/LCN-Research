@@ -10,6 +10,7 @@ results_rq1_med
 results_rq2
 med_results_rq2
 results_rq3*
+results_rq2_alt
 
 # Ignore summary csv
 experiment_summary.csv
