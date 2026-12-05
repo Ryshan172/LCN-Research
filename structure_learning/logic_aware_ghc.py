@@ -1,5 +1,14 @@
+"""RQ3 first-improvement hill climbing with logic-aware or random ordering.
+
+The primary comparison uses standard mutation and strict improvements.
+Plateau moves, tabu memory, restarts and frequency-based exploration are
+independently configurable extensions. Stagnation tracks the global best.
+Restart clears move memory and retains recently departed structures.
+"""
+
 import copy
 import random
+from time import perf_counter
 from collections import deque
 
 import networkx as nx
@@ -9,91 +18,8 @@ from mutations.mutation_functions import (
     extract_constraint_dependencies,
     post_mutation_contraint_repair,
     standard_mutation,
+    valid_dag,
 )
-
-
-"""
-Logic-Aware Variable-Ordered GHC (LA-GHC)
-
-An algorithm designed to make use of logic-aware variable ordering
-to better navigate the search space during LCN structure learning.
-
-Division of responsibility
---------------------------
-    LANO (Logic-Aware Neighbourhood Ordering)
-        decides WHAT is offered up for mutation, i.e. the order in
-        which candidate node relationships (graph edits) are explored.
-
-    Mutation operators (standard / constraint / repair)
-        decide HOW a mutation occurs. They are the unchanged RQ2
-        operators, called with the specific edit selected by LANO.
-
-    Interval BIC
-        decides whether the mutated structure is accepted. The scoring
-        function is identical to RQ2 and is injected by the caller.
-
-The contribution is therefore confined to how the search space is
-traversed. Scoring and mutations are held fixed.
-
-
-Why ordering matters (and where it is placed in GHC)
-----------------------------------------------------
-Textbook GHC evaluates the WHOLE neighbourhood and moves to the best
-neighbour. Under that rule the order in which neighbours are generated
-has no effect on the result, so an ordering heuristic cannot contribute.
-
-LA-GHC instead uses FIRST-IMPROVEMENT hill climbing (as RQ2 did, by
-sampling one neighbour at a time): neighbours are evaluated in priority
-order and the first acceptable one is taken. Under a finite evaluation
-budget the ordering then determines
-    (a) which improving move is taken when several exist, and
-    (b) how many evaluations are spent before an improving move is found.
-Both directly affect the structure that is reached.
-
-The baseline used for comparison (ordering="random") is the same
-procedure with a uniformly shuffled neighbourhood, i.e. stochastic
-first-improvement GHC with tabu list and random restarts.
-
-
-Escaping local optima
----------------------
-Stagnation does not imply global optimality. The search uses explicit
-diversification policies, kept separate from LANO:
-
-    Plateau traversal:
-        equal-score (neutral) moves are accepted for a limited number of
-        consecutive steps. This matters for Interval BIC because adding a
-        parent that is absent from the aggregate table leaves the score
-        unchanged, so the landscape contains large plateaus.
-
-    Tabu list:
-        (i) the inverse of recently applied moves is tabu, unless the move
-            yields a new best score (aspiration criterion);
-        (ii) recently visited structures are tabu, preventing cycling.
-
-    Random restart:
-        triggered when the neighbourhood contains no acceptable move
-        (local optimum / end of plateau) or no new best score has been
-        found for `stagnation_limit` iterations. The search restarts from
-        the best structure perturbed by random edits (iterated local
-        search), so restarts do not simply retrace the previous path.
-
-Limits
-------
-Every non-improving mechanism is bounded:
-
-    max_plateau_moves         consecutive neutral moves
-    max_total_plateau_moves   neutral moves per restart cycle
-    stagnation_limit          iterations without a new best score
-    tabu_size                 tenure of tabu moves and structures
-    max_restarts              number of restarts
-    perturbation_size         random edits applied at each restart
-    max_evaluations           score evaluations (hard stop)
-
-Limits left as None are scaled to the number of variables n (see
-resolve_search_limits), since a fixed limit is generous for small
-networks and restrictive for large ones.
-"""
 
 
 # Search-level edit names -> mutation operator names
@@ -115,13 +41,17 @@ DEFAULT_LANO_WEIGHTS = {
     "pair_link": 2.0,
     "violation_change": 3.0,
 
-    # Small bonus for less frequently considered edits
-    "exploration": 0.1,
+    # [Change] Disable the edit-frequency bonus in the primary comparison.
+    # [Reasoning] With equal logical priorities, edit history should leave the random
+    # tie-break intact.
+    "exploration": 0.0,
 }
 
+# [Change] Keep direct-edge requirements for both primitive and derived rules.
+# [Reasoning] A chain repeats logical evidence, so its derived rule carries half weight.
 # Constraint type weights. A derived (chained) constraint is entailed
-# by two others, so the dependency it expresses can be mediated by an
-# intermediate variable and does not require a direct edge.
+# by two others. Both rule types require a direct edge in the structural
+# approximation, but derived evidence has less influence on the ranking.
 PRIMITIVE_CONSTRAINT_WEIGHT = 1.0
 DERIVED_CONSTRAINT_WEIGHT = 0.5
 
@@ -148,7 +78,9 @@ def is_derived_constraint(rule, logical_constraints):
 
     # Look for a first rule that starts the same way:  a=va -> b=vb
     for first in logical_constraints:
-        if first is rule or first["if"] != {a: va}:
+        # [Change] Skip chains whose first link has several consequents.
+        # [Reasoning] The two-rule chain test needs one intermediate variable and value.
+        if first is rule or first["if"] != {a: va} or len(first["then"]) != 1:
             continue
 
         (b, vb), = first["then"].items()
@@ -337,6 +269,11 @@ def generate_candidate_edits(lcn_state):
     graph.add_nodes_from(nodes)
     graph.add_edges_from(edges)
 
+    # [Change] Apply the RQ2 parent cap when generating legal neighbours.
+    # [Reasoning] An addition gives the target a parent. A reversal gives the source a
+    # parent.
+    parent_cap = lcn_state.get("max_in_degree")
+
     # Consider every ordered pair of variables
     for source in nodes:
         for target in nodes:
@@ -356,10 +293,12 @@ def generate_candidate_edits(lcn_state):
                 reversible = not nx.has_path(graph, source, target)
                 graph.add_edge(source, target)
 
-                if reversible:
+                if reversible and (parent_cap is None or graph.in_degree(source) < parent_cap):
                     yield {"type": "edge_reverse", "edge": edge}
 
-            elif (target, source) not in edges:
+            elif (target, source) not in edges and (
+                parent_cap is None or graph.in_degree(target) < parent_cap
+            ):
                 # Adding source -> target is only safe if target
                 # cannot already reach source
                 if not nx.has_path(graph, target, source):
@@ -545,7 +484,9 @@ def logic_aware_priority_queue(
 
 
 # 4. MUTATION OPERATOR DISPATCH
-def apply_ordered_mutation(lcn_state, candidate_edit, mutation_strategy="constraint"):
+# [Change] Use standard mutation by default for a ranked proposal.
+# [Reasoning] This evaluates the single edit whose priority LANO computed.
+def apply_ordered_mutation(lcn_state, candidate_edit, mutation_strategy="standard"):
     """
     Apply the SPECIFIC candidate_edit selected by LANO using one of the
     existing mutation operators.
@@ -556,7 +497,10 @@ def apply_ordered_mutation(lcn_state, candidate_edit, mutation_strategy="constra
     # Translate the edit name to the operator's name (reverse -> flip)
     mutation_type = EDIT_TO_OPERATOR[candidate_edit["type"]]
     edge = candidate_edit["edge"]
-    constraint_index = lcn_state.get("constraint_index", {})
+    # [Change] Pass None to the RQ2 operator when the rule index is absent.
+    # [Reasoning] None triggers a scan of incident rules. An empty index skips that
+    # scan.
+    constraint_index = lcn_state.get("constraint_index")
 
     # Hand the chosen edge to the existing RQ2 mutation operator
     if mutation_strategy == "standard":
@@ -577,8 +521,10 @@ def apply_ordered_mutation(lcn_state, candidate_edit, mutation_strategy="constra
     else:
         raise ValueError(f"Unknown strategy: {mutation_strategy}")
 
-    # The operator returns the state unchanged when it rejects an edit
-    if candidate is lcn_state or set(candidate["edges"]) == set(lcn_state["edges"]):
+    # [Change] Compare normalised edge sets after mutation.
+    # [Reasoning] Repair can reproduce the incumbent, and stored edges can be lists or
+    # tuples.
+    if candidate is lcn_state or structure_signature(candidate) == structure_signature(lcn_state):
         return None
 
     return candidate
@@ -595,8 +541,15 @@ def perturb_structure(lcn_state, num_edits, mutation_strategy, rng):
     Apply `num_edits` random legal edits (through the same mutation
     operator) to diversify the search after stagnation.
     """
-    state = copy.deepcopy(lcn_state)
+    # [Change] Keep the public perturbation helper returning a graph.
+    # [Reasoning] Only the search diagnostics need the additional proposal count.
+    state, _ = _perturb_with_count(lcn_state, num_edits, mutation_strategy, rng)
+    return state
 
+
+def _perturb_with_count(lcn_state, num_edits, mutation_strategy, rng):
+    state = copy.deepcopy(lcn_state)
+    examined = 0
     for _ in range(num_edits):
         # Pick legal edits in random order ...
         edits = list(generate_candidate_edits(state))
@@ -604,6 +557,10 @@ def perturb_structure(lcn_state, num_edits, mutation_strategy, rng):
 
         # ... and apply the first one the operator accepts
         for edit in edits:
+            # [Change] Count each restart proposal before applying the operator.
+            # [Reasoning] Rejected attempts also cost work, even though perturbation
+            # spends no score evaluations.
+            examined += 1
             candidate = apply_ordered_mutation(state, edit, mutation_strategy)
 
             if candidate is None or creates_cycle(candidate["edges"], state["nodes"]):
@@ -612,7 +569,7 @@ def perturb_structure(lcn_state, num_edits, mutation_strategy, rng):
             state = candidate
             break
 
-    return state
+    return state, examined
 
 
 def random_initial_structure(initial_state, rng, expected_edges=None):
@@ -650,12 +607,19 @@ def random_initial_structure(initial_state, rng, expected_edges=None):
     order = nodes[:]
     rng.shuffle(order)
 
-    state["edges"] = [
-        (order[i], order[j])
-        for i in range(n)
-        for j in range(i + 1, n)
-        if rng.random() < edge_prob
-    ]
+    # [Change] Cap each child's parent count during random initialisation.
+    # [Reasoning] A graph drawn in topological order can still exceed the RQ2 parent
+    # limit.
+    parent_cap = state.get("max_in_degree")
+    parent_counts = dict.fromkeys(nodes, 0)
+    state["edges"] = []
+    for i, parent in enumerate(order):
+        for child in order[i + 1:]:
+            if parent_cap is not None and parent_counts[child] >= parent_cap:
+                continue
+            if rng.random() < edge_prob:
+                state["edges"].append((parent, child))
+                parent_counts[child] += 1
 
     return state
 
@@ -700,21 +664,25 @@ def resolve_search_limits(
 
 
 # 6. LA-GHC
+# [Change] Start both orderings with strict improvement and with plateau, tabu and
+# restarts disabled.
+# [Reasoning] These shared defaults isolate the effect of ordering in the primary
+# comparison.
 def logic_aware_greedy_hill_climbing(
     samples_df,
     aggregate_table,
     initial_state,
     score_function,
-    mutation_strategy="constraint",
+    mutation_strategy="standard",
     ordering="lano",
     max_evaluations=500,
-    max_iter=10_000,
+    max_iter=None,
     stagnation_limit=None,
-    allow_plateau=True,
+    allow_plateau=False,
     max_plateau_moves=None,
     max_total_plateau_moves=None,
-    tabu_size=None,
-    max_restarts=5,
+    tabu_size=0,
+    max_restarts=0,
     perturbation_size=None,
     scoring="mid",
     lano_weights=None,
@@ -752,6 +720,23 @@ def logic_aware_greedy_hill_climbing(
         diagnostics:
             Search statistics, including stagnation and moves.
     """
+    # [Change] Time the search from entry, including logic-profile construction.
+    # [Reasoning] Equal score budgets can mask differences in ranking and mutation
+    # costs.
+    started = perf_counter()
+    # [Change] Reserve an evaluation for the starting graph and default the iteration
+    # cap to the budget.
+    # [Reasoning] Every successful primary step consumes an evaluation, so that cap
+    # permits the full run.
+    if max_evaluations < 1:
+        raise ValueError("max_evaluations must include the initial score.")
+    if max_iter is None:
+        max_iter = max_evaluations
+    if max_iter < 1:
+        raise ValueError("max_iter must be positive.")
+    # [Change] Overlay the requested weights on the primary defaults.
+    # [Reasoning] A sensitivity run can vary one weight while holding the others fixed.
+    lano_weights = {**DEFAULT_LANO_WEIGHTS, **(lano_weights or {})}
     if max_restarts < 0:
         raise ValueError("max_restarts cannot be negative.")
 
@@ -762,6 +747,12 @@ def logic_aware_greedy_hill_climbing(
     current = copy.deepcopy(initial_state)
     current["edges"] = [tuple(edge) for edge in current["edges"]]
     nodes = current["nodes"]
+
+    # [Change] Validate the supplied start with the shared RQ2 DAG and parent-cap check.
+    # [Reasoning] The initial graph is scored before any mutation runs its own validity
+    # checks.
+    if not valid_dag(nodes, current["edges"], current.get("max_in_degree")):
+        raise ValueError("Initial structure must be a DAG respecting the parent cap.")
 
     # Work out all search limits (scaled to network size if not given)
     limits = resolve_search_limits(
@@ -811,6 +802,8 @@ def logic_aware_greedy_hill_climbing(
     stagnation = 0
     plateau_moves = 0
     cycle_plateau_moves = 0
+    restart_examined = 0
+    iterations = 0
     restarts = 0
     accepted_uphill = 0
     accepted_neutral = 0
@@ -820,7 +813,7 @@ def logic_aware_greedy_hill_climbing(
     rejected_tabu = 0
     termination_reason = "max_iterations"
 
-    for iteration in range(max_iter):
+    for _ in range(max_iter):
 
         # Stop when the evaluation budget is used up
         if evaluations >= max_evaluations:
@@ -828,6 +821,10 @@ def logic_aware_greedy_hill_climbing(
             break
 
         # Generate and rank candidate edits (LANO or random order)
+        # [Change] Count iterations only after the budget check.
+        # [Reasoning] A budget spent on the initial graph yields zero neighbourhood
+        # scans.
+        iterations += 1
         ordered_edits = logic_aware_priority_queue(
             current,
             profile,
@@ -952,9 +949,13 @@ def logic_aware_greedy_hill_climbing(
         tabu_moves.clear()
 
         # ... and continue from a randomly perturbed copy of S_best
-        current = perturb_structure(
+        current, examined = _perturb_with_count(
             best_state, perturbation_size, mutation_strategy, rng
         )
+        # [Change] Accumulate perturbation attempts separately across restarts.
+        # [Reasoning] Climbing counts feed the optional exploration bonus and must
+        # exclude restart attempts.
+        restart_examined += examined
         current_score = evaluate(current)
         trajectory.append(current_score)
 
@@ -967,9 +968,17 @@ def logic_aware_greedy_hill_climbing(
     edge_set = structure_signature(best_state)
     required = profile["required_pairs"]
 
+    # [Change] Report climbing, restart and total proposals alongside score evaluations.
+    # [Reasoning] A proposal can be rejected before scoring, so evaluations alone
+    # undercount work.
+    climbing_examined = sum(exploration_counts.values())
     diagnostics = {
         "ordering": ordering,
-        "iterations": iteration + 1,
+        "iterations": iterations,
+        "climbing_proposals_examined": climbing_examined,
+        "restart_proposals_examined": restart_examined,
+        "proposals_examined": climbing_examined + restart_examined,
+        "runtime_sec": perf_counter() - started,
         "evaluations": evaluations,
         "evaluations_to_best": best_found_at,
         "best_score": best_score,
@@ -981,7 +990,10 @@ def logic_aware_greedy_hill_climbing(
         "rejected_by_operator": rejected_by_operator,
         "rejected_cyclic": rejected_cyclic,
         "rejected_tabu": rejected_tabu,
-        "termination_reason": termination_reason,
+        # [Change] Report budget exhaustion when the final permitted iteration spends
+        # the last evaluation.
+        # [Reasoning] The loop may finish before reaching its next budget check.
+        "termination_reason": "evaluation_budget" if evaluations >= max_evaluations else termination_reason,
         "constraint_dependencies": len(required),
         "constraint_dependencies_satisfied": sum(
             pair in edge_set for pair in required
