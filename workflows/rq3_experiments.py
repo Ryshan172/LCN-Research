@@ -41,7 +41,7 @@ LCN structure learning compared to established procedures?
 Search procedures compared (scoring function and mutation operators are
 identical across all of them):
 
-    rq2_ghc: optional RQ2 fixed-mutation reference.
+    rq2_ghc: RQ2 fixed-mutation reference for the empty/required-arc start.
     ghc_tabu_rr: historical identifier for the random-order search.
     la_ghc: the same search in LANO order. Standard mutation and strict
         improvement are the primary settings. Enable extensions explicitly.
@@ -507,10 +507,14 @@ def rq3_experiment_run_variants(
     scorings=("mid",),
     initialisations=("empty", "random"),
     constraint_noises=(0.0,),
-    # [Change] The primary pair differs only in ordering. RQ2 and the other
-    # mutation strategies remain selectable for separate comparisons.
-    mutation_strategies=("standard",),
-    search_methods=("ghc_tabu_rr", "la_ghc"),
+    # [Change] Run all three RQ2 mutation strategies in each preset.
+    # [Reasoning] Standard gives the primary ordering comparison. Repeating the
+    # same matched pair under constraint-aware mutation and repair tests each extension.
+    mutation_strategies=("standard", "constraint", "repair"),
+    # [Change] Include the RQ2 hill climber in the default comparison.
+    # [Reasoning] Random ordering isolates the effect of LANO, while RQ2
+    # measures performance against the earlier fixed-mutation search.
+    search_methods=SEARCH_METHODS,
     runs_per_config=10,
     budget_factor=2,
     max_evaluations=None,
