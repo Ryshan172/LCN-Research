@@ -1,6 +1,6 @@
 import itertools
 from lcn_functions.model import create_lcn
-from metric_functions.kl_divergence import kl_divergence_from_samples
+from metric_functions.kl_divergence import exact_kl_divergence
 from metric_functions.structural_hamming_distance import structural_hamming_distance_compare
 from sampler_functions.bn_topological import ancestral_sample_bn, build_precise_bn_from_lcn
 from sampler_functions.contingency_sampler import credal_aggregate_intervals, sample_dataset
@@ -249,10 +249,9 @@ def run_workflow_config(size, interval_width, width_dist_type, in_degree, num_sa
     # Fit parameters
     learned_bn_model.fit(bn_forward_samples)
 
-    kl_baseline_vs_learned = kl_divergence_from_samples(
+    kl_baseline_vs_learned = exact_kl_divergence(
         true_model=model,
-        approx_model=learned_bn_model,
-        samples_df=bn_forward_samples
+        approx_model=learned_bn_model
     )
 
     print("KL Baseline vs Learned BN")
@@ -265,10 +264,9 @@ def run_workflow_config(size, interval_width, width_dist_type, in_degree, num_sa
     lcn_learned_bn = build_bn_from_lcn_learned(interval_bic_results, model, bn_forward_samples)
 
     # Compute KL Divergence
-    kl_baseline_vs_lcn_learned = kl_divergence_from_samples(
+    kl_baseline_vs_lcn_learned = exact_kl_divergence(
         true_model=model,
-        approx_model=lcn_learned_bn,
-        samples_df=bn_forward_samples
+        approx_model=lcn_learned_bn
     )
 
     print("KL Baseline vs LCN-learned")
