@@ -10,6 +10,10 @@ results_med
 results_rq2
 med_results_rq2
 results_rq3*
+prediction_results
+
+# Ignore med_lcns
+med_lcns
 
 # Ignore summary csv
 experiment_summary.csv
