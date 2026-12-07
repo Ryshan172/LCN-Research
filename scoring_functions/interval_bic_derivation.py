@@ -47,11 +47,11 @@ def compute_interval_BIC(aggregate_df):
             parent_config = row['parent_config']
             N = row['N_total']
 
-            # Joint probability intervals
-            joint_lower[(parent_config, True)] = row['count_true_lower'] / N
-            joint_upper[(parent_config, True)] = row['count_true_upper'] / N
-            joint_lower[(parent_config, False)] = row['count_false_lower'] / N
-            joint_upper[(parent_config, False)] = row['count_false_upper'] / N
+            # Joint cell probabilities use the full sample count M. Dividing by N gives P(Y | X).
+            joint_lower[(parent_config, True)] = row['count_true_lower'] / M
+            joint_upper[(parent_config, True)] = row['count_true_upper'] / M
+            joint_lower[(parent_config, False)] = row['count_false_lower'] / M
+            joint_upper[(parent_config, False)] = row['count_false_upper'] / M
 
             # Marginal of parent configuration X
             marginal_x_lower[parent_config] = N / M
