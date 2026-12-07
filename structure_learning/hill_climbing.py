@@ -1,5 +1,8 @@
 from pgmpy.estimators import HillClimbSearch, BIC
 import os
+from math import ceil, floor
+
+import pandas as pd
 from pgmpy.estimators import StructureScore
 
 from scoring_functions.interval_bic_derivation import compute_interval_BIC
@@ -64,7 +67,7 @@ def run_hillclimbing_bic(df):
 
 
 # Interval BIC Interval Hill Climbing wrapper
-def run_interval_bic_hillclimb(df_samples, full_table, scoring):
+def run_interval_bic_hillclimb(df_samples, full_table, scoring, *, interval_width=None):
     """
     Run greedy hill climbing using interval BIC (low/mid/high)
     df_samples: LCN forward samples
@@ -72,7 +75,7 @@ def run_interval_bic_hillclimb(df_samples, full_table, scoring):
     """
 
     df = df_samples.astype("category")
-    scorer = IntervalBICScore(df, full_table, scoring=scoring)
+    scorer = IntervalBICScore(df, full_table, scoring=scoring, interval_width=interval_width)
     hc = HillClimbSearch(df)
     best_model = hc.estimate(scoring_method=scorer)
 
@@ -94,17 +97,48 @@ class IntervalBICScore(StructureScore):
     Supports 'low', 'mid', 'high' collapsing strategies.
     """
 
-    def __init__(self, data, full_table, scoring="mid"):
+    def __init__(self, data, full_table, scoring="mid", *, interval_width=None):
         super().__init__(data)
         self.full_table = full_table
         self.scoring = scoring
+        if interval_width is not None and not 0 <= interval_width <= 1:
+            raise ValueError("interval_width must be between 0 and 1")
+        self.interval_width = interval_width
+
+    def _candidate_table(self, node, parents):
+        """
+        Count the proposed parents in the observed RQ1 samples. Regrouping the
+        generating graph's table hid every candidate absent from its parent list.
+        Center each interval on the observed frequency using the run's full width.
+        """
+        counts = self.state_counts(node, parents, reindex=False)
+        counts = counts.reindex([False, True], fill_value=0)
+        rows = []
+        for config, state_counts in counts.items():
+            n_false, n_true = map(int, state_counts)
+            total = n_false + n_true
+            radius = total * self.interval_width / 2
+            lower = max(0, floor(n_true - radius))
+            upper = min(total, ceil(n_true + radius))
+            rows.append({
+                "node": node,
+                "parent_config": config if parents else (),
+                "N_total": total,
+                "count_true_lower": lower,
+                "count_true_upper": upper,
+                "count_false_lower": total - upper,
+                "count_false_upper": total - lower,
+            })
+        return pd.DataFrame(rows)
 
     def local_score(self, node, parents):
         """
         Compute the node-level score using interval BIC for the candidate parent set.
         """
-        # Regroup table for this node and parent set
-        df_regrouped = regroup_for_parents(self.full_table, node, parents)
+        if self.interval_width is None:
+            df_regrouped = regroup_for_parents(self.full_table, node, parents)
+        else:
+            df_regrouped = self._candidate_table(node, parents)
 
         # Compute node-level interval BIC
         interval_bic = compute_interval_BIC(df_regrouped)

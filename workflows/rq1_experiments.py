@@ -1,6 +1,6 @@
 import itertools
 from lcn_functions.model import create_lcn
-from metric_functions.kl_divergence import kl_divergence_from_samples
+from metric_functions.kl_divergence import exact_kl_divergence
 from metric_functions.structural_hamming_distance import structural_hamming_distance_compare
 from sampler_functions.bn_topological import ancestral_sample_bn, build_precise_bn_from_lcn
 from sampler_functions.contingency_sampler import credal_aggregate_intervals, sample_dataset
@@ -122,15 +122,17 @@ def run_structural_hamming_distance(true_model, learned_bn_dict):
     }
 
 
-def interval_bic_structure_learn(credal_aggregate_table, lcn_forward_samples):
+def interval_bic_structure_learn(credal_aggregate_table, lcn_forward_samples, *, interval_width=None):
     """
     Run greedy hill climbing with interval BIC, returning three networks
     for lower, mid, and upper BIC.
     """
     results = {}
     for scoring in ['low', 'mid', 'high']:
-        edges, score = run_interval_bic_hillclimb(lcn_forward_samples, credal_aggregate_table, scoring)
-        results[scoring] = {'edges': edges, 'score': score}
+        edges, score = run_interval_bic_hillclimb(
+            lcn_forward_samples, credal_aggregate_table, scoring, interval_width=interval_width
+        )
+        results[scoring] = {'edges': list(edges), 'score': score}
 
     # Compute the full network interval BIC from the contingency table
     interval_per_node = compute_interval_BIC(credal_aggregate_table)
@@ -162,7 +164,7 @@ def run_interval_lcn_shd(true_model, interval_bic_results):
 
 
 def build_bn_from_lcn_learned(interval_bic_results, baseline_bn, baseline_bn_samples):
-    # Since all 3 LCN-BNs from 'Interval BIC Results' have the same structure, just need to evaluate one (mid) 
+    # RQ1 evaluates KL for the structure learned with the midpoint score.
     
     # Extract the learned BIC structure 
     lcn_edges = list(interval_bic_results['mid']['edges'])
@@ -220,7 +222,9 @@ def run_workflow_config(size, interval_width, width_dist_type, in_degree, num_sa
 
 
     # (4.1) Learn LCN structure with interval BIC and heuristic approaches
-    interval_bic_results = interval_bic_structure_learn(lcn_aggregate_table, lcn_samples_df)
+    interval_bic_results = interval_bic_structure_learn(
+        lcn_aggregate_table, lcn_samples_df, interval_width=interval_width
+    )
     print('Interval BIC Results')
     print(interval_bic_results)
 
@@ -249,10 +253,9 @@ def run_workflow_config(size, interval_width, width_dist_type, in_degree, num_sa
     # Fit parameters
     learned_bn_model.fit(bn_forward_samples)
 
-    kl_baseline_vs_learned = kl_divergence_from_samples(
+    kl_baseline_vs_learned = exact_kl_divergence(
         true_model=model,
-        approx_model=learned_bn_model,
-        samples_df=bn_forward_samples
+        approx_model=learned_bn_model
     )
 
     print("KL Baseline vs Learned BN")
@@ -265,10 +268,9 @@ def run_workflow_config(size, interval_width, width_dist_type, in_degree, num_sa
     lcn_learned_bn = build_bn_from_lcn_learned(interval_bic_results, model, bn_forward_samples)
 
     # Compute KL Divergence
-    kl_baseline_vs_lcn_learned = kl_divergence_from_samples(
+    kl_baseline_vs_lcn_learned = exact_kl_divergence(
         true_model=model,
-        approx_model=lcn_learned_bn,
-        samples_df=bn_forward_samples
+        approx_model=lcn_learned_bn
     )
 
     print("KL Baseline vs LCN-learned")

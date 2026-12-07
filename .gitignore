@@ -5,7 +5,7 @@ __pycache__/
 **/__pycache__/
 
 # Ignore results
-results
+results*
 results_med
 results_rq2
 med_results_rq2
