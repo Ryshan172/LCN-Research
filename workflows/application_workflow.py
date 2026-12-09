@@ -281,36 +281,37 @@ def apply_graph_data_prediction(bn, df, target="X14"):
     y_true = []
     y_pred = []
 
-    nodes = list(df.columns)
+    # X5/X6/X7 encode mutually exclusive, exhaustive length-of-stay categories.
+    # X8/X9 encode complementary diagnosis-count categories. Withhold the other
+    # indicators of the same outcome so no model can read the answer from them.
+    related_indicators = {
+        "X7": ("X5", "X6"),
+        "X8": ("X9",),
+        "X9": ("X8",),
+    }
+    excluded = {target, *related_indicators.get(target, ())}
+    evidence_columns = [col for col in df.columns if col not in excluded]
 
-    for _, row in df.iterrows():
+    # Exact inference depends only on the evidence for this fixed network and target.
+    # Reuse the prediction for repeated evidence, but score every row in its original order.
+    prediction_by_evidence = {}
+    observations = df[[target, *evidence_columns]].itertuples(index=False, name=None)
+    for observation in observations:
+        values = observation[1:]
+        prediction = prediction_by_evidence.get(values)
+        if prediction is None:
+            evidence = {col: int(value) for col, value in zip(evidence_columns, values)}
+            try:
+                result = infer.query(variables=[target], evidence=evidence, show_progress=False)
+                prediction = int(np.argmax(result.values))
+            except Exception:
+                # Preserve the per-row fallback and retry if this evidence appears again.
+                prediction = 0
+            else:
+                prediction_by_evidence[values] = prediction
 
-        # ground truth
-        true_value = int(row[target])
-
-        # evidence = all other variables
-        evidence = {
-            col: int(row[col])
-            for col in nodes
-            if col != target
-        }
-
-        try:
-            result = infer.query(
-                variables=[target],
-                evidence=evidence,
-                show_progress=False
-            )
-
-            # binary classification: pick most likely state
-            pred_value = int(np.argmax(result.values))
-
-        except Exception:
-            # fallback if inference fails
-            pred_value = 0
-
-        y_true.append(true_value)
-        y_pred.append(pred_value)
+        y_true.append(int(observation[0]))
+        y_pred.append(prediction)
 
     # metrics
     output = {
@@ -445,7 +446,7 @@ def run_application_workflow(csv_data):
         "ibic_high": ibic_high_bn,
         "bn_rand": bn_random
     }
-
+    
     targets = ["X7", "X8", "X9"]
 
     results = run_predictions(
