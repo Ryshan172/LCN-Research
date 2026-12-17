@@ -1,8 +1,10 @@
 import itertools
+import random
 
+from metric_functions.rq2_probability_sentences import evaluate_probability_sentences
 from utils.data_saving import save_experiment_to_json
 from workflow_helpers.generate_lcn_from_csv import generate_and_save_lcn
-from workflows.rq2_experiments import compute_edge_metrics, compute_kl, compute_shd, evaluate_interval_bic, generate_lcn, hill_climb, random_restart_hill_climb, sample_lcn, tabu_search
+from workflows.rq2_experiments import compute_edge_metrics, compute_kl, compute_shd, evaluate_interval_bic, experiment_start, generate_lcn, hill_climb, random_restart_hill_climb, sample_lcn, tabu_search
 from pgmpy.models import DiscreteBayesianNetwork
 from pgmpy.estimators import MaximumLikelihoodEstimator
 
@@ -24,7 +26,8 @@ def run_rq2_med_experiment_steps(
     num_samples,
     search_method="hill_climbing",
     mutation_type="edge_add",
-    mutation_strategy="standard"
+    mutation_strategy="standard",
+    start_seed=None,
 ):
     # ----------------------------------------------------
     # STEP 1: Generate a ground-truth LCN (data-generating model)
@@ -60,10 +63,12 @@ def run_rq2_med_experiment_steps(
     # nodes = list(lcn.nodes())
     nodes = lcn["nodes"]
 
-    logical_constraints = getattr(
-        lcn,
-        "logical_constraints",
-        []
+    # Changed: Read the medical model's rules from its dictionary and pass its parent cap to each search.
+    logical_constraints = lcn.get("logical_constraints", [])
+    if start_seed is None:
+        start_seed = random.getrandbits(32)
+    initial_edges, move_available = experiment_start(
+        nodes, logical_constraints, mutation_strategy, mutation_type, in_degree, start_seed
     )
 
     # ----------------------------------------------------
@@ -79,6 +84,8 @@ def run_rq2_med_experiment_steps(
             aggregate_table,
             nodes,
             logical_constraints=logical_constraints,
+            max_in_degree=in_degree,
+            initial_edges=initial_edges,
             mutation_strategy=mutation_strategy,
             mutation_type=mutation_type
         )
@@ -92,6 +99,8 @@ def run_rq2_med_experiment_steps(
             aggregate_table,
             nodes,
             logical_constraints=logical_constraints,
+            max_in_degree=in_degree,
+            initial_edges=initial_edges,
             mutation_type=mutation_type,
             mutation_strategy=mutation_strategy
         )
@@ -103,6 +112,8 @@ def run_rq2_med_experiment_steps(
             aggregate_table,
             nodes,
             logical_constraints=logical_constraints,
+            max_in_degree=in_degree,
+            initial_edges=initial_edges,
             mutation_strategy=mutation_strategy,
             mutation_type=mutation_type
         )
@@ -181,10 +192,16 @@ def run_rq2_med_experiment_steps(
             "mutation_strategy": mutation_strategy
         },
         "structure": {
+            # Changed: Distinguish an immobile start from a feasible edit rejected by the score.
+            "start_seed": start_seed,
+            "initial_edges": initial_edges,
+            "initial_move_available": move_available,
             "learned_edges": best_edges,
             "shd": shd
         },
         "edge_metrics": edge_metrics,
+        # Changed: Check probability sentences on the fitted BN after the search has finished.
+        "probability_sentences": evaluate_probability_sentences(learned_bn, lcn),
         "kl_divergence": kl,
         "interval_bic": bic_metrics,
         "trajectory": trajectory
