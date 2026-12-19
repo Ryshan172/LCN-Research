@@ -11,7 +11,8 @@ import numpy as np
 import pandas as pd
 from pgmpy.models import DiscreteBayesianNetwork
 
-from mutations.mutation_functions import extract_constraint_dependencies
+from metric_functions.rq2_probability_sentences import evaluate_probability_sentences
+from mutations.mutation_functions import extract_constraint_dependencies, valid_dag
 from structure_learning.logic_aware_ghc import (
     logic_aware_greedy_hill_climbing,
     random_initial_structure,
@@ -37,21 +38,10 @@ LCN structure learning compared to established procedures?
 Search procedures compared (scoring function and mutation operators are
 identical across all of them):
 
-    rq2_ghc:
-        The RQ2 hill climber: one randomly sampled mutation per step,
-        strict uphill acceptance, no tabu / restarts. It always starts
-        from the empty graph and scores with "mid", so it is only run
-        in configurations with initialisation="empty" and scoring="mid".
-
-    ghc_tabu_rr:
-        Established procedure: first-improvement GHC over a uniformly
-        shuffled neighbourhood, with tabu list, plateau moves and
-        random restarts.
-
-    la_ghc:
-        Logic-Aware Variable-Ordered GHC. Identical to ghc_tabu_rr except
-        the neighbourhood is ordered by LANO. Any difference between
-        ghc_tabu_rr and la_ghc is therefore attributable to the ordering.
+    rq2_ghc: RQ2 fixed-mutation reference for the empty/required-arc start.
+    ghc_tabu_rr: historical identifier for the random-order search.
+    la_ghc: the same search in LANO order. Standard mutation and strict
+        improvement are the primary settings. Enable extensions explicitly.
 
 Design:
     Paired. For each (size, in_degree, interval_width, repeat) a single
@@ -116,6 +106,8 @@ def generate_rq3_data(
     num_samples,
     seed,
     max_attempts=5,
+    constraint_noises=(0.0,),
+    constrained=False,
 ):
     """
     Generate and sample a ground-truth LCN with a reproducible seed.
@@ -134,6 +126,23 @@ def generate_rq3_data(
             lcn = generate_lcn(size, interval_width, width_dist_type, in_degree)
             make_sampler_compatible(lcn)
             samples_df, aggregate_table = sample_lcn(lcn, num_samples)
+
+            # [Change] Validate all requested priors before emitting any arm.
+            # [Reasoning] Redrawing one method alone would break seed pairing.
+            if samples_df.empty:
+                raise RuntimeError("No observations in the sampled trial")
+            for noise in constraint_noises:
+                rules, _ = corrupt_constraints(
+                    lcn["logical_constraints"],
+                    lcn["edges"],
+                    lcn["nodes"],
+                    noise,
+                    random.Random(seed_for(data_seed, "noise", noise)),
+                )
+                if constrained:
+                    required = extract_constraint_dependencies(rules)
+                    if not valid_dag(lcn["nodes"], required, in_degree):
+                        raise RuntimeError("Required edges violate the DAG or parent cap")
 
             return lcn, samples_df, aggregate_table, data_seed
 
@@ -183,6 +192,11 @@ def corrupt_constraints(logical_constraints, true_edges, nodes, noise_rate, rng)
         if a != b and (a, b) not in adjacent
     ]
 
+    # [Change] A complete graph cannot supply an incorrect non-adjacent pair.
+    # [Reasoning] Retry this paired draw before choosing corrupted rules.
+    if not non_adjacent:
+        raise RuntimeError("No non-adjacent pair available for constraint noise")
+
     # Choose which constraints to corrupt
     corrupted = sorted(rng.sample(range(len(noisy)), num_corrupt))
 
@@ -224,13 +238,10 @@ def seed_for(*parts):
 
 # ---------- SEARCH DISPATCH -------------
 def method_applicable(search_method, initialisation, scoring):
-    """Check whether the search method supports the requested initialisation.
+    """Keep the RQ2 reference in the empty/required-arc start stratum.
 
-    rq2_ghc constructs its own start: empty for standard mutation and the
-    required arcs for rejection or repair. The benchmark enables this method
-    under the "empty" initialisation setting because it cannot take an
-    externally supplied random start. Its default score is the IBIC midpoint;
-    the scoring argument does not filter configurations here.
+    The two RQ3 ordering arms also compare random starts. All three methods
+    accept the requested IBIC endpoint or midpoint.
     """
     if search_method == "rq2_ghc":
         return initialisation == "empty"
@@ -276,7 +287,10 @@ def run_search(
             max_iter=max_evaluations - 1,
             # Changed: Index RQ3 evaluation counts and time-to-best by actual score calls.
             record_noops=False,
-            scoring=scoring
+            scoring=scoring,
+            # [Change] Give the reference its actual matched start and parent cap.
+            initial_edges=initial_state["edges"],
+            max_in_degree=initial_state.get("max_in_degree"),
         )
 
         # Evaluation at which the best score was first reached
@@ -285,6 +299,7 @@ def run_search(
         diagnostics = {
             "evaluations": len(trajectory),
             "evaluations_to_best": trajectory.index(best_score) + 1,
+            "final_score": trajectory[-1],
             "best_score": best_score,
             "mutation_type": rq2_mutation_type,
         }
@@ -375,6 +390,15 @@ def run_rq3_experiment_steps(
     # ----------------------------------------------------
     # STEP 3: Search behaviour metrics
     # ----------------------------------------------------
+    # [Change] Save the incumbent best at each evaluation, including restarts
+    # that lower the current score. Use the same improvement rule as each search.
+    best = trajectory[0]
+    best_curve = []
+    tolerance = 0.0 if search_method == "rq2_ghc" else 1e-9
+    for value in trajectory:
+        if value > best + tolerance:
+            best = value
+        best_curve.append(best)
     bic_metrics = evaluate_interval_bic(trajectory)
 
     # ----------------------------------------------------
@@ -405,6 +429,8 @@ def run_rq3_experiment_steps(
     # fit() without an estimator defaults to Maximum Likelihood
     # in both older and newer (>=1.1) pgmpy versions.
     # ----------------------------------------------------
+    learned_bn = None
+    sentences = None
     try:
         learned_bn = DiscreteBayesianNetwork(best_edges)
         learned_bn.add_nodes_from(nodes)
@@ -417,11 +443,16 @@ def run_rq3_experiment_steps(
         kl = compute_kl(true_bn, learned_bn, samples_df)
 
     except Exception as e:
-        # e.g. RQ2 hill climbing is not guaranteed to return a DAG
+        # Preserve the structural measurements if distributional evaluation fails.
         print(f"KL divergence not computed: {e}")
         kl = None
 
     # ----------------------------------------------------
+    # [Change] Evaluate the original probability sentences on the fitted model.
+    # [Reasoning] A sentence-evaluation failure should not discard a valid KL.
+    if learned_bn is not None and learned_bn.get_cpds():
+        sentences = evaluate_probability_sentences(learned_bn, lcn)
+
     # STEP 6: Return full experiment results
     # ----------------------------------------------------
     return {
@@ -432,11 +463,13 @@ def run_rq3_experiment_steps(
         },
         "edge_metrics": edge_metrics,
         "kl_divergence": kl,
+        "probability_sentences": sentences,
         "interval_bic": bic_metrics,
         "constraint_satisfaction": constraint_satisfaction,
         "true_constraint_satisfaction": true_constraint_satisfaction,
         "runtime_sec": runtime_sec,
         "search_diagnostics": diagnostics,
+        "best_score_trajectory": best_curve,
         "trajectory": trajectory
     }
 
@@ -449,7 +482,13 @@ def rq3_experiment_run_variants(
     scorings=("mid",),
     initialisations=("empty", "random"),
     constraint_noises=(0.0,),
+    # [Change] Run all three RQ2 mutation strategies in each preset.
+    # [Reasoning] Standard gives the primary ordering comparison. Repeating the
+    # same matched pair under constraint-aware mutation and repair tests each extension.
     mutation_strategies=("standard", "constraint", "repair"),
+    # [Change] Include the RQ2 hill climber in the default comparison.
+    # [Reasoning] Random ordering isolates the effect of LANO, while RQ2
+    # measures performance against the earlier fixed-mutation search.
     search_methods=SEARCH_METHODS,
     runs_per_config=10,
     budget_factor=2,
@@ -499,6 +538,8 @@ def rq3_experiment_run_variants(
                 in_degree,
                 num_samples,
                 seed=base_seed + seed_for(size, in_degree, interval_width, repeat_idx),
+                constraint_noises=constraint_noises,
+                constrained=any(s in ("constraint", "repair") for s in mutation_strategies),
             )
 
             nodes = lcn["nodes"]
@@ -507,7 +548,7 @@ def rq3_experiment_run_variants(
             for initialisation in initialisations:
 
                 # Same starting edges for every method and noise level
-                empty_state = initialise_structure(nodes, logical_constraints=[])
+                empty_state = initialise_structure(nodes, max_in_degree=in_degree)
 
                 if initialisation == "random":
                     start_edges = random_initial_structure(
@@ -530,14 +571,6 @@ def rq3_experiment_run_variants(
                         random.Random(seed_for(data_seed, "noise", constraint_noise)),
                     )
 
-                    # Learner's starting state: nodes, start edges and
-                    # the given constraints (but not the true graph)
-                    initial_state = initialise_structure(
-                        nodes,
-                        logical_constraints=given_constraints
-                    )
-                    initial_state["edges"] = list(start_edges)
-
                     # Same search seed for every method on this LCN
                     search_seed = seed_for(data_seed, "search")
 
@@ -550,6 +583,26 @@ def rq3_experiment_run_variants(
                         # Skip rq2_ghc where it can't be configured
                         if not method_applicable(search_method, initialisation, scoring):
                             continue
+
+                        # [Change] Keep rq2_ghc on RQ2's feasible start, while RQ3 arms
+                        # (ghc_tabu_rr, la_ghc) start from the actual empty/random graph
+                        # without pre-populating all required arcs.
+                        # [Reasoning] Pre-populating every required arc makes constraint
+                        # rejection and post-mutation repair behave identically on
+                        # single-edge edits. Keeping rq2_ghc's feasible start avoids
+                        # conflicting with rq2_experiments.hill_climb.
+                        if search_method == "rq2_ghc":
+                            initial_state = initialise_structure(
+                                nodes, given_constraints, mutation_strategy, in_degree
+                            )
+                        else:
+                            initial_state = initialise_structure(
+                                nodes, given_constraints, "empty", in_degree
+                            )
+                        edges = initial_state["edges"]
+                        for edge in start_edges:
+                            if valid_dag(nodes, edges + [edge], in_degree):
+                                edges.append(edge)
 
                         print(
                             f"{experiment_name} run {run_counter} | "
@@ -720,7 +773,10 @@ def summarise_rq3_results(
 
             # probabilistic / scoring metrics
             "kl_divergence": results.get("kl_divergence"),
-            "ibic_best_score": ibic.get("best_score"),
+            "search_seed": params.get("search_seed"),
+            "search_options": json.dumps(params.get("search_options") or {}, sort_keys=True),
+            "ibic_best_score": float(ibic["best_score"]) if ibic.get("best_score") is not None else None,
+            "ibic_final_score": float(trajectory[-1]) if trajectory else None,
             "ibic_stability": ibic.get("stability"),
             "constraint_satisfaction": results.get("constraint_satisfaction"),
             "true_constraint_satisfaction": results.get("true_constraint_satisfaction"),
@@ -728,6 +784,10 @@ def summarise_rq3_results(
             # search efficiency
             "evaluations": diagnostics.get("evaluations"),
             "evaluations_to_best": diagnostics.get("evaluations_to_best"),
+            # [Change] Rejected proposals consume time even when no IBIC call is made.
+            "climbing_proposals_examined": diagnostics.get("climbing_proposals_examined"),
+            "restart_proposals_examined": diagnostics.get("restart_proposals_examined"),
+            "proposals_examined": diagnostics.get("proposals_examined"),
             "restarts": diagnostics.get("restarts"),
             "accepted_uphill": diagnostics.get("accepted_uphill"),
             "accepted_neutral": diagnostics.get("accepted_neutral"),
