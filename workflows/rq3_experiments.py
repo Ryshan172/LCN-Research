@@ -584,12 +584,21 @@ def rq3_experiment_run_variants(
                         if not method_applicable(search_method, initialisation, scoring):
                             continue
 
-                        # [Change] Constrained arms start with all supplied rule arcs.
-                        # [Reasoning] Constrained strategies require rule parents at start;
-                        # add shared random-start proposals only where they remain legal.
-                        initial_state = initialise_structure(
-                            nodes, given_constraints, mutation_strategy, in_degree
-                        )
+                        # [Change] Keep rq2_ghc on RQ2's feasible start, while RQ3 arms
+                        # (ghc_tabu_rr, la_ghc) start from the actual empty/random graph
+                        # without pre-populating all required arcs.
+                        # [Reasoning] Pre-populating every required arc makes constraint
+                        # rejection and post-mutation repair behave identically on
+                        # single-edge edits. Keeping rq2_ghc's feasible start avoids
+                        # conflicting with rq2_experiments.hill_climb.
+                        if search_method == "rq2_ghc":
+                            initial_state = initialise_structure(
+                                nodes, given_constraints, mutation_strategy, in_degree
+                            )
+                        else:
+                            initial_state = initialise_structure(
+                                nodes, given_constraints, "empty", in_degree
+                            )
                         edges = initial_state["edges"]
                         for edge in start_edges:
                             if valid_dag(nodes, edges + [edge], in_degree):

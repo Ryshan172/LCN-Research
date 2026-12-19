@@ -20,3 +20,6 @@ experiment_summary.csv
 
 # Results files
 *.csv
+
+# Latex
+algorithm_tex/

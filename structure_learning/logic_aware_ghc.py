@@ -514,9 +514,25 @@ def apply_ordered_mutation(lcn_state, candidate_edit, mutation_strategy="standar
         )
 
     elif mutation_strategy == "repair":
-        candidate = post_mutation_contraint_repair(
-            lcn_state, constraint_index, mutation_type, edge=edge
+        # [Change] Run targeted RQ3 repair on local/incident rules even when a parent
+        # cap is configured, then enforce valid_dag with the parent cap below.
+        # [Reasoning] mutation_functions.post_mutation_contraint_repair checks all
+        # global rules whenever "max_in_degree" is present in lcn_state, which blocks
+        # repair from incomplete empty/random RQ3 starts without touching RQ2 code.
+        repair_state = (
+            {k: v for k, v in lcn_state.items() if k != "max_in_degree"}
+            if "max_in_degree" in lcn_state
+            else lcn_state
         )
+        candidate = post_mutation_contraint_repair(
+            repair_state, constraint_index, mutation_type, edge=edge
+        )
+        if candidate is repair_state:
+            return None
+        if "max_in_degree" in lcn_state:
+            candidate["max_in_degree"] = lcn_state["max_in_degree"]
+        if not valid_dag(candidate["nodes"], candidate["edges"], lcn_state.get("max_in_degree")):
+            return None
 
     else:
         raise ValueError(f"Unknown strategy: {mutation_strategy}")
@@ -534,6 +550,16 @@ def apply_ordered_mutation(lcn_state, candidate_edit, mutation_strategy="standar
 def structure_signature(lcn_state):
     # A hashable fingerprint of the graph (its set of edges)
     return frozenset(map(tuple, lcn_state["edges"]))
+
+
+# [Change] Represent realised transitions as edge-set differences move(X, Y).
+# [Reasoning] Stall-removal steps and post-mutation repair can alter multiple edges
+# in one step, matching Algorithm 3 (Scan) in algorithm_tex/rq3_algorithm.tex.
+def structure_move(from_edges, to_edges):
+    return (
+        frozenset(from_edges - to_edges),
+        frozenset(to_edges - from_edges),
+    )
 
 
 def perturb_structure(lcn_state, num_edits, mutation_strategy, rng):
@@ -631,6 +657,7 @@ def resolve_search_limits(
     max_total_plateau_moves=None,
     tabu_size=None,
     perturbation_size=None,
+    max_stall_attempts=None,
 ):
     """
     Fill limits left as None with values scaled to the number of
@@ -639,6 +666,7 @@ def resolve_search_limits(
     n = max(num_nodes, 1)
 
     # Defaults grow with the number of variables n
+    # [Change] Add max_stall_attempts (H, default n) for Algorithm 2 (ClimbStep).
     limits = {
         "stagnation_limit": 2 * n if stagnation_limit is None else stagnation_limit,
         "max_plateau_moves": n if max_plateau_moves is None else max_plateau_moves,
@@ -649,6 +677,7 @@ def resolve_search_limits(
         "perturbation_size": (
             max(2, n // 4) if perturbation_size is None else perturbation_size
         ),
+        "max_stall_attempts": n if max_stall_attempts is None else max_stall_attempts,
     }
 
     if limits["stagnation_limit"] < 1:
@@ -656,7 +685,13 @@ def resolve_search_limits(
 
     if any(
         limits[name] < 0
-        for name in ("max_plateau_moves", "max_total_plateau_moves", "tabu_size", "perturbation_size")
+        for name in (
+            "max_plateau_moves",
+            "max_total_plateau_moves",
+            "tabu_size",
+            "perturbation_size",
+            "max_stall_attempts",
+        )
     ):
         raise ValueError("Search limits cannot be negative.")
 
@@ -687,6 +722,7 @@ def logic_aware_greedy_hill_climbing(
     scoring="mid",
     lano_weights=None,
     seed=None,
+    max_stall_attempts=None,
 ):
     """
     Logic-Aware Variable-Ordered Greedy Hill Climbing.
@@ -762,12 +798,15 @@ def logic_aware_greedy_hill_climbing(
         max_total_plateau_moves=max_total_plateau_moves,
         tabu_size=tabu_size,
         perturbation_size=perturbation_size,
+        max_stall_attempts=max_stall_attempts,
     )
     stagnation_limit = limits["stagnation_limit"]
     max_plateau_moves = limits["max_plateau_moves"]
     max_total_plateau_moves = limits["max_total_plateau_moves"]
     tabu_size = limits["tabu_size"]
     perturbation_size = limits["perturbation_size"]
+    max_stall_attempts = limits["max_stall_attempts"]
+    parent_cap = current.get("max_in_degree")
 
     # Analyse the constraints once (they don't change during search)
     profile = build_logic_profile(
@@ -813,78 +852,91 @@ def logic_aware_greedy_hill_climbing(
     rejected_tabu = 0
     termination_reason = "max_iterations"
 
-    for _ in range(max_iter):
+    # [Change] Implement Algorithm 3 (Scan) and Algorithm 2 (ClimbStep) from
+    # algorithm_tex/rq3_algorithm.tex: scan candidates built from a working graph,
+    # check full run feasibility and edge-difference tabu moves against the incumbent,
+    # and on a stalled ordinary scan attempt up to H edits after removing one random arc.
+    def scan_neighbourhood(working_state, attempt_limit=None):
+        nonlocal evaluations, current, current_score, best_state, best_score, best_found_at
+        nonlocal plateau_moves, cycle_plateau_moves
+        nonlocal accepted_uphill, accepted_neutral, rejected_candidates
+        nonlocal rejected_by_operator, rejected_cyclic, rejected_tabu
 
-        # Stop when the evaluation budget is used up
-        if evaluations >= max_evaluations:
-            termination_reason = "evaluation_budget"
-            break
-
-        # Generate and rank candidate edits (LANO or random order)
-        # [Change] Count iterations only after the budget check.
-        # [Reasoning] A budget spent on the initial graph yields zero neighbourhood
-        # scans.
-        iterations += 1
         ordered_edits = logic_aware_priority_queue(
-            current,
+            working_state,
             profile,
             exploration_counts=exploration_counts,
             ordering=ordering,
             rng=rng,
             weights=lano_weights,
         )
+        edits_to_try = (
+            ordered_edits if attempt_limit is None else ordered_edits[:attempt_limit]
+        )
 
         current_signature = structure_signature(current)
-        moved = False
-        new_best = False
+        # Preserve any required arcs already satisfied by the incumbent S (matters
+        # when ClimbStep removes an arc from working copy W).
+        required_in_current = (
+            profile["required_pairs"] & current_signature
+            if mutation_strategy in ("constraint", "repair")
+            else set()
+        )
 
-        # Try edits in ranked order; take the first acceptable one
-        for edit in ordered_edits:
-
+        for edit in edits_to_try:
             if evaluations >= max_evaluations:
                 break
 
-            # Remember that this edit has been tried once more
             key = edit_key(edit)
             exploration_counts[key] = exploration_counts.get(key, 0) + 1
 
-            # Apply the mutation (standard / constraint / repair)
-            candidate = apply_ordered_mutation(current, edit, mutation_strategy)
+            candidate = apply_ordered_mutation(
+                working_state, edit, mutation_strategy
+            )
 
-            # The operator rejected the edit
             if candidate is None:
                 rejected_by_operator += 1
                 continue
 
-            # Repair may add further edges, so validity is re-checked.
-            if creates_cycle(candidate["edges"], nodes):
-                rejected_cyclic += 1
-                continue
-
             candidate_signature = structure_signature(candidate)
 
-            # A recently visited structure cannot beat the best score,
-            # so it is skipped without spending an evaluation.
+            # Skip candidates whose edge set matches the incumbent S (e.g. re-adding
+            # the arc temporarily removed in ClimbStep).
+            if candidate_signature == current_signature:
+                rejected_by_operator += 1
+                continue
+
+            # Check full run feasibility (fixed nodes, acyclicity, parent cap, and
+            # required edges already held by S) before spending an evaluation.
+            if not valid_dag(nodes, candidate["edges"], parent_cap):
+                if creates_cycle(candidate["edges"], nodes):
+                    rejected_cyclic += 1
+                else:
+                    rejected_by_operator += 1
+                continue
+
+            if required_in_current and not required_in_current.issubset(candidate_signature):
+                rejected_by_operator += 1
+                continue
+
             if candidate_signature in tabu_structures:
                 rejected_tabu += 1
                 continue
 
-            # Evaluate IBIC(S')
             candidate_score = evaluate(candidate)
             trajectory.append(current_score)
 
-            # Tabu move: skip it, unless it beats the best score so far
-            # (aspiration criterion)
-            if key in tabu_moves and candidate_score <= best_score + SCORE_TOLERANCE:
+            if (
+                structure_move(current_signature, candidate_signature) in tabu_moves
+                and candidate_score <= best_score + SCORE_TOLERANCE
+            ):
                 rejected_tabu += 1
                 continue
 
-            # Greedy uphill acceptance: IBIC(S') > IBIC(S)
             if candidate_score > current_score + SCORE_TOLERANCE:
                 accepted_uphill += 1
                 plateau_moves = 0
 
-            # Plateau move: IBIC(S') == IBIC(S), within the plateau limits
             elif (
                 allow_plateau
                 and abs(candidate_score - current_score) <= SCORE_TOLERANCE
@@ -895,31 +947,58 @@ def logic_aware_greedy_hill_climbing(
                 plateau_moves += 1
                 cycle_plateau_moves += 1
 
-            # Worse score: reject S'
             else:
                 rejected_candidates += 1
                 continue
 
-            # Accepted: forbid undoing this move, and forbid going back
-            # to the graph we just left
-            tabu_moves.append(inverse_edit_key(edit))
+            tabu_moves.append(
+                structure_move(candidate_signature, current_signature)
+            )
             tabu_structures.append(current_signature)
 
-            # Move to S'
             current = candidate
             current_score = candidate_score
             trajectory[-1] = current_score
-            moved = True
 
-            # Update S_best if this is the best graph so far
+            new_best = False
             if current_score > best_score + SCORE_TOLERANCE:
                 best_state = copy.deepcopy(current)
                 best_score = current_score
                 best_found_at = evaluations
                 new_best = True
 
-            # One move per iteration, so stop scanning
+            return True, new_best
+
+        return False, False
+
+    def climb_step():
+        moved, new_best = scan_neighbourhood(current, attempt_limit=None)
+        if (
+            moved
+            or evaluations >= max_evaluations
+            or not current["edges"]
+            or max_stall_attempts == 0
+        ):
+            return moved, new_best
+
+        # Bounded perturbation on a stall: remove one uniform random arc from a
+        # working copy W without consulting constraints, then scan up to H edits.
+        working = copy.deepcopy(current)
+        working["edges"].pop(rng.randrange(len(working["edges"])))
+        return scan_neighbourhood(working, attempt_limit=max_stall_attempts)
+
+    for _ in range(max_iter):
+
+        # Stop when the evaluation budget is used up
+        if evaluations >= max_evaluations:
+            termination_reason = "evaluation_budget"
             break
+
+        # [Change] Count iterations only after the budget check.
+        # [Reasoning] A budget spent on the initial graph yields zero neighbourhood
+        # scans.
+        iterations += 1
+        moved, new_best = climb_step()
 
         # Stagnation counts iterations without a new best score.
         stagnation = 0 if new_best else stagnation + 1
