@@ -734,6 +734,7 @@ def summarise_rq3_results(
         structure = results.get("structure", {})
         edge_metrics = results.get("edge_metrics", {})
         shd = structure.get("shd", {})
+        sentences = (results.get("probability_sentences") or {}).get("summary", {})
         ibic = results.get("interval_bic", {})
         diagnostics = results.get("search_diagnostics", {})
         trajectory = results.get("trajectory", [])
@@ -770,6 +771,19 @@ def summarise_rq3_results(
             "extra_edges": len(shd.get("extra", [])),
             "orientation_errors": shd.get("orientation_errors"),
             "initial_edges": len(structure.get("initial_edges", [])),
+
+            # [Change] Export RQ2-style fitted-model probability-sentence metrics.
+            # [Reasoning] Already computed in run_rq3_experiment_steps and saved in JSON.
+            "any_rule_violation_probability": sentences.get("any_rule_violation_probability"),
+            "hard_rule_count": sentences.get("hard_rule_count"),
+            "hard_rule_zero_support": sentences.get("hard_rule_zero_support"),
+            "hard_rule_satisfied_supported": sentences.get("hard_rule_satisfied_supported"),
+            "hard_rule_satisfaction_rate": sentences.get("hard_rule_satisfaction_rate"),
+            "interval_row_count": sentences.get("interval_row_count"),
+            "interval_row_zero_support": sentences.get("interval_row_zero_support"),
+            "interval_row_satisfied_supported": sentences.get("interval_row_satisfied_supported"),
+            "interval_row_satisfaction_rate": sentences.get("interval_row_satisfaction_rate"),
+            "max_interval_violation": sentences.get("max_interval_violation"),
 
             # probabilistic / scoring metrics
             "kl_divergence": results.get("kl_divergence"),
